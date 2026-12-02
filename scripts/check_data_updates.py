@@ -32,6 +32,20 @@ MONTHS = [
 
 USCIS_BASE = "https://www.uscis.gov/sites/default/files/document/data"
 DOS_BASE = "https://travel.state.gov/content/dam/visas/Statistics/Immigrant-Statistics/MonthlyIVIssuances/Excel"
+# travel.state.gov 的 Akamai 规则挂在主机名上:对托管 runner 一律 403,而同一 /content/dam/ 路径
+# 在 adoption.state.gov / childabduction.state.gov 两个镜像上实测 200(sniff_visa_bulletin.py 的
+# 公告抓取就是这么活下来的)。文件与列表页都按主机顺序逐个试,主机对了路径一个字不用改。
+DOS_HOSTS = ["travel.state.gov", "adoption.state.gov", "childabduction.state.gov"]
+
+
+def dos_host_variants(url: str) -> list[str]:
+    """把 travel.state.gov 的 URL 展开成三个主机的候选,主站在前。"""
+    out = []
+    for h in DOS_HOSTS:
+        u = re.sub(r"^https://[^/]+/", f"https://{h}/", url)
+        if u not in out:
+            out.append(u)
+    return out
 
 
 def emit_env(key: str, val: str):
@@ -112,7 +126,11 @@ def dos_official_latest():
     NOVEMBER2021 这类无空格的历史命名变体（Wayback 快照里的改写链接同样匹配）。
     官网被挡(403)时退而读列表页的新近 Wayback 快照——官方恢复发布也能在
     ≤35 天内被发现,不再依赖锚点 120 天过期提醒;两路都不可得才返回 None。"""
-    html = _get_text(DOS_LIST_PAGE)
+    html = ""
+    for u in dos_host_variants(DOS_LIST_PAGE):
+        html = _get_text(u)
+        if html:
+            break
     if not html:
         html = _wayback_recent_text(DOS_LIST_PAGE)
     if not html:
@@ -599,13 +617,19 @@ def check_dos_issuance(dry_run: bool) -> list[str]:
             tail = ("%20-%20IV%20Issuances%20by%20FSC%20or%20Place%20of%20Birth"
                     "%20and%20Visa%20Class.xlsx")
             mon_up = month_name.upper()
-            candidates = [
+            paths = [
                 f"{DOS_BASE}/FY{fy}/{mon_up}%20{cal_year}{tail}",
                 f"{DOS_BASE}/FY{fy}/{mon_up}{cal_year}{tail}",   # NOVEMBER2021 式无空格变体
+                f"{DOS_BASE}/{mon_up}%20{cal_year}{tail}",       # 无 FY 子目录(PDF 版就放在根目录)
             ]
-            for url in candidates:
-                if probe_diag("DOS签发", url) != 200:
+            # 每条路径 × 三个主机;首个探测走 probe_diag 记录主站状态,其余静默
+            candidates = [u for pth in paths for u in dos_host_variants(pth)]
+            for i, url in enumerate(candidates):
+                st = probe_diag("DOS签发", url) if i == 0 else probe_status(url)
+                if st != 200:
                     continue
+                if "travel.state.gov" not in url:
+                    print(f"  [镜像] {local.name} 经 {url.split('/')[2]} 取得")
                 new_files.append(str(local.relative_to(REPO_ROOT)))
                 if not dry_run:
                     if download(url, local):

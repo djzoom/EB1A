@@ -309,6 +309,13 @@ check("含 年_月 数字变体", any(u.endswith("/eb_inventory_2026_10.xlsx") f
 check("含官方新命名 _v1 变体", _c[1].endswith("/eb_inventory_october_2026_v1.xlsx"), True)
 check("全部指向 USCIS 数据目录", all(u.startswith(C.USCIS_BASE + "/") for u in _c), True)
 
+print("\n## 10. DOS 签发:主机镜像展开")
+# travel.state.gov 对托管 runner 403,同路径在 adoption/childabduction 镜像上 200。
+_u = C.dos_host_variants(C.DOS_BASE + "/FY2026/OCTOBER%202025%20-%20x.xlsx")
+check("主站在前", _u[0].startswith("https://travel.state.gov/"), True)
+check("三个主机", [x.split('/')[2] for x in _u], C.DOS_HOSTS)
+check("路径不变", len({x.split('/', 3)[3] for x in _u}), 1)
+
 print()
 if FAILED:
     print(f"❌ {len(FAILED)} 项失败: {FAILED}")
