@@ -285,8 +285,18 @@ def freshness_report():
                              "请人工确认官方是否恢复发布并更新 data/dos_publication_anchor.json")
         else:
             loc = fmt(dos_local) if dos_local else "无"
-            lines.append(f"  DOS 签发量(月): 本地 {loc} < 锚点官方 {fmt(aym)} ⚠️真漏抓")
-            stale.append(f"DOS 官方(人工锚点)已发布 {fmt(aym)} 但本地仅 {loc}，请修抓取/URL")
+            blocked = _probe_state.get("DOS签发") == 403
+            lines.append(f"  DOS 签发量(月): 本地 {loc} < 锚点官方 {fmt(aym)} ⚠️真漏抓"
+                         + ("（runner 被 403 挡，需手动下载）" if blocked else ""))
+            if blocked:
+                # 通道被封时自动抓取修不了,天天催没有意义:每周一提醒一次手动下载。
+                # 2026-12-02 实测三主机统计目录全 403,而官方已恢复发布到 ≥2026-02。
+                if now.weekday() == 0:
+                    stale.append(f"DOS 官方已发布 {fmt(aym)} 但本地仅 {loc}；runner 被 403 挡住——"
+                                 "请从住宅 IP 下载缺失月份放入 data/raw/dos/"
+                                 "（命名 iv_issuance_<month>_<year>.xlsx）")
+            else:
+                stale.append(f"DOS 官方(人工锚点)已发布 {fmt(aym)} 但本地仅 {loc}，请修抓取/URL")
     elif dos_official is None:
         calendar("DOS 签发量(月)", dos_local, 5, "（官网不可达，按日历预算）")
     elif dos_local is None or dos_official > dos_local:
