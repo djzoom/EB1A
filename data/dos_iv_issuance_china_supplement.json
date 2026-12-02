@@ -1,0 +1,29 @@
+{
+  "_readme": [
+    "DOS《Monthly Immigrant Visa Issuances by Foreign State of Chargeability or Place of Birth and Visa Class》",
+    "中国大陆出生 职业类各 visa class 的月度【领事】签发数,人工补录。",
+    "为什么人工:travel.state.gov 及 adoption/childabduction 镜像的统计目录对托管 runner 全部 403(2026-12-02 实测),",
+    "自动抓取不可用;用户从官网下载 PDF 原件后,用 pdftotext 抽取『China – mainland born』各行,数字逐月核对。",
+    "口径:仅领事(使馆)签发,不含 USCIS 境内 I-485 批准;E1 含 E11/E12/E13 及其派生(官方月报不再细分)。",
+    "与 data/eb1_china_visas_issued.json(按财年、领事+AOS 合计)不是同一口径,不能相加或替换。",
+    "巡检(check_data_updates.freshness_report)把本文件的最新月份与 data/raw/dos/*.xlsx 取较新作为『本地已有』。"
+  ],
+  "_scope": "china_mainland_born_consular_monthly",
+  "_source": "用户 2026-12-02 上传的官方 PDF 原件(OCTOBER 2025 … FEBRUARY 2026 - IV Issuances by FSC or Place of Birth and Visa Class)",
+  "_classes": {"E1": "EB-1 含派生", "E2": "EB-2 含派生", "E3": "EB-3 含派生", "EW": "EB-3 其他工人含派生", "all_iv_total": "该月全球全部移民签证合计"},
+  "months": {
+    "2025-10": {"E1": 85,  "E2": 63, "E3": 14, "EW": 36, "all_iv_total": 52400},
+    "2025-11": {"E1": 169, "E2": 42, "E3": 35, "EW": 45, "all_iv_total": 42720},
+    "2025-12": {"E1": 73,  "E2": 45, "E3": 45, "EW": 63, "all_iv_total": 46478},
+    "2026-01": {"E1": 143, "E2": 37, "E3": 24, "EW": 56, "all_iv_total": 34599},
+    "2026-02": {"E1": 109, "E2": 25, "E3": 17, "EW": 24, "all_iv_total": 26483}
+  },
+  "_context_from_local_xlsx": {
+    "_note": "同口径对照,取自 data/raw/dos/iv_issuance_*.xlsx(E1 列)",
+    "FY2024_total_E1": 1856,
+    "FY2025_total_E1": 2393,
+    "FY2025_oct_to_feb_E1": 1976,
+    "FY2026_oct_to_feb_E1": 579,
+    "_reading": "FY2026 前五个月领事 EB-1 签发较 FY2025 同期 -71%,但高于 FY2024 同期(289)。FY2025 Q1 是前置集中签发(2024-10 单月 817)。领事签发量取决于 cutoff 之前还有多少文件齐全的境外案,不是供给上限;模型供给按 cutoff 实际推进速度标定,不据此改。"
+  }
+}

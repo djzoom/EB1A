@@ -168,6 +168,24 @@ def _dos_anchor():
         return None
 
 
+def _dos_supplement_latest():
+    """data/dos_iv_issuance_china_supplement.json 里最新月份 (year, month)。
+    统计目录对 runner 全部 403 后,月度签发由用户下载 PDF、人工抽取补录;补录进了仓库就算"本地已有",
+    否则巡检会一直把官方已发而本地缺的月份当漏抓催人。"""
+    import json
+    p = REPO_ROOT / "data" / "dos_iv_issuance_china_supplement.json"
+    if not p.exists():
+        return None
+    try:
+        with open(p, encoding="utf-8") as fh:
+            months = json.load(fh).get("months", {})
+        ym = [(int(k[:4]), int(k[5:7])) for k in months if re.match(r"^\d{4}-\d{2}$", k)]
+        return max(ym) if ym else None
+    except (OSError, ValueError, AttributeError):
+        print("  dos_iv_issuance_china_supplement.json 解析失败,忽略")
+        return None
+
+
 def _supplement_latest_quarter():
     """data/i140_china_receipts_supplement.json 里最新季度的"季度末" (year, month)。
     社区手工补充的收件数据已进模型,故新鲜度应把它算上(否则误报 xlsx 漏抓)。"""
@@ -268,7 +286,10 @@ def freshness_report():
     # 官网不可达(403 反爬)时退而对照人工锚点;两者都没有才落到日历预算。
     def fmt(ym):
         return f"{ym[0]}-{ym[1]:02d}"
-    dos_local = _newest_month(DOS_DIR, "iv_issuance_*.xlsx", r"iv_issuance_([a-z]+)_(\d{4})")
+    dos_local = max([x for x in (
+        _newest_month(DOS_DIR, "iv_issuance_*.xlsx", r"iv_issuance_([a-z]+)_(\d{4})"),
+        _dos_supplement_latest(),           # 人工补录(PDF 抽取)的月份也算"已有"
+    ) if x], default=None)
     dos_official = dos_official_latest()
     anchor = _dos_anchor()
     if dos_official is None and anchor:
@@ -277,7 +298,7 @@ def freshness_report():
         if dos_local and dos_local >= aym:
             if age <= valid:
                 lines.append(f"  DOS 签发量(月): 本地 {fmt(dos_local)} = 锚点官方最新 {fmt(aym)} ✅"
-                             f"（官网不可达；{ver:%Y-%m-%d} 人工核实官方停更于 {fmt(aym)}，非漏抓）")
+                             f"（官网不可达；{ver:%Y-%m-%d} 人工核实官方最新至 {fmt(aym)}，非漏抓）")
             else:
                 lines.append(f"  DOS 签发量(月): 本地 {fmt(dos_local)}；锚点已 {age} 天未复核 ⚠️")
                 stale.append(f"DOS 官网持续不可达且锚点已 {age} 天(>{valid})未复核"

@@ -316,6 +316,9 @@ check("主站在前", _u[0].startswith("https://travel.state.gov/"), True)
 check("三个主机", [x.split('/')[2] for x in _u], C.DOS_HOSTS)
 check("路径不变", len({x.split('/', 3)[3] for x in _u}), 1)
 
+print("\n## 11. DOS 签发:人工补录月份算作本地已有")
+check("补录文件最新月份 = 2026-02", C._dos_supplement_latest(), (2026, 2))
+
 print()
 if FAILED:
     print(f"❌ {len(FAILED)} 项失败: {FAILED}")
