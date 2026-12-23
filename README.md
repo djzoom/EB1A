@@ -42,26 +42,22 @@ EB1A/
 
 ## 数据自动更新
 
-排期数据由 GitHub Actions 定时探测 DOS 签证公告并自动上线。两条数据通道的可达性不同
-（2026-08-22 实测，托管 runner 与住宅 IP 各跑一遍）：
+GitHub Actions 每天自动探测几次。各数据源的可达性见 [`DATA_SOURCES.md`](./DATA_SOURCES.md)，
+它会变，改代码前先看日志里的实际状态码。
 
-| 数据源 | GitHub 托管 runner | 住宅 IP |
+| 数据 | GitHub 托管 runner（2026-12-23） | 结果 |
 |---|---|---|
-| **DOS 公告**（表A/表B cutoff） | ✅ 200 —— 走 `adoption.state.gov` 镜像 | ✅ 200 |
-| **USCIS AOS 递交用表**（用A还是用B） | ❌ 403 | ✅ 200 |
+| USCIS 递交用表（A 还是 B） | ✅ 可达 | 自动更新上线 |
+| DOS 公告（表A/表B 日期） | ❌ 官网与镜像都是 403 | 只能认出「已发布」并推一条 Bark，日期需录入 |
 
-WAF 规则挂在 hostname 上，不是按出口 IP 段封：`travel.state.gov` 挡所有自动化访问，
-但同一套内容树的镜像主机（`adoption.state.gov` / `childabduction.state.gov`）谁都不挡。
-所以**排期数字全自动，不需要自己的机器**；只有 USCIS 用表必须从住宅 IP 取。
+日期录入：Actions → Sniff Visa Bulletin → Run workflow，填 `manual_bulletin` / `manual_fad` / `manual_dff`，
+之后自动开 PR、合并、部署。
 
-用表值守（一个 cron，不需要注册 runner）：
+如果家里的网络打得开镜像主机，可以让自己的电脑全自动抓取（安装时会当场测试并说明结果）：
 
 ```bash
-bash scripts/uscis_chart_watch.sh --install   # 每小时问一次 USCIS，直到拿到 A/B
+bash scripts/uscis_chart_watch.sh --install   # 每小时一次；--remove 卸载
 ```
-
-自建 runner 只在托管探测失效（过了 20 号仍没抓到公告）时作为人工接管的保险，
-部署与开关见 [`docs/self-hosted-runner.md`](./docs/self-hosted-runner.md)。
 
 ## 关键数据源
 

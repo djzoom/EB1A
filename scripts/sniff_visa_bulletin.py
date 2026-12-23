@@ -1,15 +1,13 @@
 #!/usr/bin/env python3
 """
-自学习签证公告探测器（EB-1 中国大陆）。
+签证公告探测器（EB-1 中国大陆）。
 
 设计目标：尽量轻 + 自己回测自己。
-- 门控（命中即退、零请求）：按美东时间 America/New_York 判断 工作日 / 非联邦假日 /
-  高概率日 / 高概率时段 / 是否已抓到目标月；任一不满足立即退出。
+- 门控：仅按美东日期判断是否在发布窗内、是否已抓到目标月（见 gate）。
 - 探测：对可预测的"下月 bulletin URL" 发 GET，404=未发，200=已发。
 - 命中：解析 EB-1 中国大陆 表A(Final Action)/表B(Dates for Filing) + USCIS 当月开放表，
   写回 index.html；并把"本次实际探到的美东时刻"记进 data/release_log.json。
-- 自学习：≥3 条真实记录后，把高概率"星期/几号/时段"窗口收窄到历史命中范围（±缓冲），
-  下次门控更紧 → 越用越轻。探测频率由 workflow 的 cron 决定（每 30 分钟）。
+- 官网与镜像全部打不开时：用 USCIS 用表页 / 律所快讯判断「是否已发布」，只通知、不写数字。
 
 依赖：仅标准库。需在能访问 travel.state.gov 的环境运行（Actions runner / 本机；沙箱会 403）。
 
@@ -27,6 +25,7 @@ import time
 import urllib.parse
 import urllib.request
 import urllib.error
+from html import unescape
 from datetime import date, datetime, timedelta, timezone
 
 try:
@@ -42,24 +41,12 @@ UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chr
 MONTHS = ["january", "february", "march", "april", "may", "june",
           "july", "august", "september", "october", "november", "december"]
 
-# 美国联邦假日（每年初更新一次即可）。这几天 gov 不发布。
-FED_HOLIDAYS = {
-    "2026-01-01", "2026-01-19", "2026-02-16", "2026-05-25", "2026-06-19",
-    "2026-07-03", "2026-09-07", "2026-10-12", "2026-11-11", "2026-11-26", "2026-12-25",
-    "2027-01-01", "2027-01-18", "2027-02-15", "2027-05-31", "2027-06-18",
-    "2027-07-05", "2027-09-06", "2027-10-11", "2027-11-11", "2027-11-25", "2027-12-24",
-}
-
-# 固定安全日窗（不因有限历史收窄，防早发/晚发漏抓）。7–26：历史多在 8–17，但偶有 20 号及其后。
-DEFAULT_DAY_LO, DEFAULT_DAY_HI = 7, 26
-DEFAULT_HOUR_LO, DEFAULT_HOUR_HI = 9, 21    # 美东 09:00–21:00（含上午：DOS 偶在 ET 上午上线）
-MIN_RECORDS_TO_TUNE = 3
-# 分层探测：核心日全时段密探；窗口内其余为肩部日，仅少数时点稀疏探，省请求。
-# 上界原为 17，但 release_log 里实测发布日是 13/14/14/16/20——20 号发生过，
-# 却落在肩部日里(一天只探 ET 10/13/16/19 四次)。命中当天最多要晚 3 小时才发现，
-# 与"第一时间"相悖。按实测分布把核心日拉到 20，与 cron 的加密档期同步放宽。
-CORE_DAY_LO, CORE_DAY_HI = 10, 20
-SHOULDER_HOURS = (10, 13, 16, 19)   # 肩部日只在这些 ET 整点(及其 :30)探测；含上午 10 点兜住早发
+# 只留日窗：7 号起到月底都探。月初 1–6 号由 run() 的「当月期缺失则补探」覆盖。
+# 旧版还有周末/假日/时段/肩部日四道门，前提是 cron 每 10–30 分钟准点跑一次。
+# 实测 GitHub 一天只兑现 2–8 次：2026-11-09 起的 100 次运行里 72 次被这些门拦掉，
+# 2027-01 期发布当天那班也在其中。公告发出来就一直挂着，深夜或周末去看同样看得到，
+# 所以能跑的每一班都该去探。上界原为 26，而近四期实际在 9/29、10/22、11/27、12/22 发布。
+DEFAULT_DAY_LO, DEFAULT_DAY_HI = 7, 31
 
 
 def now_et():
@@ -105,35 +92,14 @@ def save_log(rows):
         json.dump(rows, f, ensure_ascii=False, indent=2)
 
 
-def learned_window(log):
-    """日窗固定为安全网（绝不因有限历史收窄 → 不漏早发/晚发）；仅从真实命中的『小时』收窄时段窗口。
-    返回 (day_lo,day_hi,hour_lo,hour_hi,tuned?)。tuned 表示时段是否已按真实命中收窄。"""
-    hours = [r["hour"] for r in log if r.get("hour") is not None]  # 仅在线真实命中的有 hour
-    if len(hours) >= MIN_RECORDS_TO_TUNE:
-        hlo, hhi = max(0, min(hours) - 1), min(23, max(hours) + 2)
-        return DEFAULT_DAY_LO, DEFAULT_DAY_HI, hlo, hhi, True
-    return DEFAULT_DAY_LO, DEFAULT_DAY_HI, DEFAULT_HOUR_LO, DEFAULT_HOUR_HI, False
-
-
 def gate(log, force=False):
     """返回 (ok, reason)。"""
     t = now_et()
     if force:
         return True, "force"
-    if t.weekday() >= 5:
-        return False, "周末"
-    if t.strftime("%Y-%m-%d") in FED_HOLIDAYS:
-        return False, "联邦假日"
-    dlo, dhi, hlo, hhi, tuned = learned_window(log)
-    if not (dlo <= t.day <= dhi):
-        return False, f"非高概率日({t.day}不在{dlo}-{dhi})"
-    if not (hlo <= t.hour < hhi):
-        return False, f"非高概率时段(ET {t.hour}点不在{hlo}-{hhi})"
-    # 分层：肩部日(高发区外的安全缓冲)仅在 SHOULDER_HOURS 探测；核心日全时段密探。
-    if not (CORE_DAY_LO <= t.day <= CORE_DAY_HI) and t.hour not in SHOULDER_HOURS:
-        return False, f"肩部日({t.day})稀疏探测：仅 ET{list(SHOULDER_HOURS)}点，本时{t.hour}点跳过"
-    tier = "核心日密探" if CORE_DAY_LO <= t.day <= CORE_DAY_HI else "肩部日稀探"
-    return True, f"{tier}({'已自学习' if tuned else '默认'}窗 {dlo}-{dhi}号 ET{hlo}-{hhi})"
+    if not (DEFAULT_DAY_LO <= t.day <= DEFAULT_DAY_HI):
+        return False, f"非发布窗({t.day}不在{DEFAULT_DAY_LO}-{DEFAULT_DAY_HI})"
+    return True, f"发布窗内({DEFAULT_DAY_LO}-{DEFAULT_DAY_HI}号)"
 
 
 def _nocache_headers():
@@ -470,30 +436,58 @@ def fetch_filing_chart(ty, tm):
         # 状态由调用方按 fetched_ok 写,本函数不再有副作用。
         print(f"[chart] 抓 USCIS AOS 页失败: {type(e).__name__}: {str(e)[:120]}")
         return None, False
-    text = re.sub(r"<[^>]+>", " ", html)
-    text = re.sub(r"\s+", " ", text)
-    # 先锚到就业类那一段,再在【该段之内】同时校验月份与用表。
-    # 只在整页范围内找月份是不够的:USCIS 更新滞后时,页面里往往还留着上一期的月份,
-    # 会取到上期结论并当成本期(与本次事故同类的"拿旧数据当新数据")。
-    seg_m = re.search(r"For\s+Employment[- ]?Based\s+Preference\s+Filings(.{0,400})", text, re.I)
-    seg = seg_m.group(1) if seg_m else None
-    if seg is None:
-        m0 = re.search(r"Employment[- ]?Based(.{0,400})", text, re.I)
-        seg = m0.group(1) if m0 else None
-    if seg is None:
-        print("[chart] 未能在 AOS 页定位就业类段落，保持 '?'")
-        return None, True
-    if not re.search(month_name + r"\s+" + str(ty), seg, re.I):
+    chart = parse_filing_chart(html, ty, tm)
+    if chart:
+        print(f"[chart] USCIS {month_name} {ty} 职业类用表 → {chart}")
+    else:
         print(f"[chart] 就业类段落未提及 {month_name} {ty}（USCIS 常滞后公告数日），保持 '?'")
-        return None, True
-    m = re.search(r"(Dates for Filing|Final Action)\s+chart", seg, re.I) \
-        or re.search(r"(Dates for Filing|Final Action)", seg, re.I)
-    if not m:
-        print("[chart] 就业类段落中未见用表说明，保持 '?'")
-        return None, True
-    chart = 'B' if 'dates for filing' in m.group(1).lower() else 'A'
-    print(f"[chart] USCIS {month_name} {ty} 职业类用表 → {chart}")
     return chart, True
+
+
+def parse_filing_chart(html, ty, tm):
+    """从 AOS 页 HTML 取 (ty,tm) 职业类用表，返回 'A'/'B'/None。
+
+    用表和月份必须出自就业类段落里的同一句：
+      "... must use the Dates for Filing chart in the ... Visa Bulletin for January 2027."
+    旧写法在 400 字符窗口里分别找月份和用表。这句话后面紧跟着「Next Month's ... Charts」，
+    下月链接一挂上来，就会把本月的用表当成下月的结论。"""
+    text = re.sub(r"\s+", " ", unescape(re.sub(r"<[^>]+>", " ", html)))
+    for m in re.finditer(r"Employment[- ]?Based\s+Preference\s+Filings(.*?)(?=Family[- ]?Sponsored\s+Filings|$)",
+                         text, re.I):
+        hit = re.search(r"(Final Action Dates?|Dates for Filing)\s+chart[^.]{0,120}?"
+                        r"Visa\s+Bulletin\s+for\s+" + MONTHS[tm - 1] + r"\s+" + str(ty),
+                        m.group(1), re.I)
+        if hit:
+            return 'B' if 'filing' in hit.group(1).lower() else 'A'
+    return None
+
+
+def published_signals(ty, tm):
+    """官网与镜像都打不开时，用别的站判断该期是否已发布。返回证据列表（空 = 没有证据）。
+
+    只回答「发了没有」，不取数字：这些是二手来源，表A/表B 仍须官方页或人工核对。"""
+    out = []
+    chart, _ok = fetch_filing_chart(ty, tm)
+    if chart:
+        out.append(f"USCIS 用表页已写明该月用表{chart}")
+    mon = MONTHS[tm - 1]
+    url = f"https://eiglaw.com/{mon}-{ty}-visa-bulletin-released/"
+    try:
+        req = urllib.request.Request(url, headers={
+            "User-Agent": "EB1A-bulletin-check (+https://github.com/djzoom/EB1A)"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            page = r.read().decode("utf-8", "ignore")
+        # 不存在的文章可能被转到首页并返回 200，故必须在 <title> 里看到目标月份
+        title = re.search(r"<title[^>]*>(.*?)</title>", page, re.I | re.S)
+        if title and re.search(rf"{mon}\s+{ty}\s+visa\s+bulletin\s+released", title.group(1), re.I):
+            out.append(f"律所快讯已上线 {url}")
+        else:
+            print("[signal] EIG 返回 200 但标题不是该期快讯，不算证据")
+    except urllib.error.HTTPError as e:
+        print(f"[signal] EIG HTTP {e.code}")
+    except Exception as e:
+        print(f"[signal] EIG 取回失败: {type(e).__name__}")
+    return out
 
 
 def read_vb_state():
@@ -516,10 +510,11 @@ def resolve_filing_chart():
         return "error", "读不到 VB_YEAR/VB_MON"
     chart, ok = fetch_filing_chart(vy, vm)
     if not chart:
-        # 关键:按【本次】是否取回页面来写状态,不去嗅探 index.html 里的旧值。
-        # 旧写法遇到已有 'error' 就不覆盖,于是托管 runner(被 403)留下的 error
-        # 会把后来真正抓通了的结果永远挡在门外。
-        write_chart_state("pending" if ok else "error")
+        # 只有取回了页面才改状态。偶发抓取失败不动它：一天跑好几班，失败就写 'error'、
+        # 下一班再写回 'pending'，会反复产生提交和 PR。通道长期不通由每日巡检的
+        # chart_pending_note 叫人。
+        if ok:
+            write_chart_state("pending")
         why = "USCIS 页面尚未更新到该月" if ok else "抓取 USCIS 失败"
         return "skip", f"{vy}-{vm:02d} AOS 用表未确认（{why}），保持待确认"
     s = open(INDEX, encoding="utf-8").read()
@@ -527,8 +522,12 @@ def resolve_filing_chart():
     s = re.sub(r"(var FILING_CHART_STATE = ')[^']*(')", lambda m: m.group(1) + "ok" + m.group(2), s, count=1)
     open(INDEX, "w", encoding="utf-8").write(s)
     label = 'Final Action(表A)' if chart == 'A' else 'Dates for Filing(表B)'
-    _emit_env("BARK_TITLE", f"EB1A · {vy}年{vm}月递交用表已确认")
-    _emit_env("BARK_BODY", f"USCIS 确认 {vy}年{vm}月职业类递交用 {label}。已自动更新上线。")
+    note = f"USCIS 确认 {vy}年{vm}月职业类递交用 {label}。已自动更新上线。"
+    # 同一班里前一步可能刚写入新一期公告，它的通知正文不能被这条盖掉
+    prev = os.environ.get("BARK_BODY")
+    if not prev:
+        _emit_env("BARK_TITLE", f"EB1A · {vy}年{vm}月递交用表已确认")
+    _emit_env("BARK_BODY", f"{prev}\n{note}" if prev else note)
     return "hit", f"FILING_CHART 补判为 {chart}（{vy}-{vm:02d}）"
 
 
@@ -646,7 +645,8 @@ def manual(args):
         return "error", f"{tag} update_index 写入失败：{type(e).__name__}: {e}"
 
     # release_log 追加(via=manual,hour=None 不进自学习窗口)；已存在则不重复
-    log = load_log()
+    # partial 只是「知道发了、还没拿到数字」的占位，录入时必须替换掉，否则该期永远算未定案
+    log = [r for r in load_log() if not (r.get("bulletin") == tag and r.get("partial"))]
     if not any(r.get("bulletin") == tag for r in log):
         if detected is None:
             # 发布日未知：只记数值，不写日期字段——release_log 的日期列会进发布窗学习，
@@ -790,6 +790,8 @@ def rehearse(tag_str, args):
         print(f"[rehearse] release_log 新记录: "
               f"{json.dumps(newrec, ensure_ascii=False) if newrec else '（无——未定案）'}")
 
+        if status == "pending" and newrec:
+            return "hit", f"彩排 {tag}: 官网取不到数字，但识别出已发布并会通知一次 → ⚠️ 仅通知，需录入"
         ok = status == "hit" and changed and newrec
         return ("hit" if ok else "error"), (
             f"彩排 {tag}: probe={status}, index.html 改 {len(changed)} 行, "
@@ -833,14 +835,20 @@ def probe_target(ty, tm, tag, log, args, t_now):
             # ② USCIS AOS 页(另一域名)出现该月 = 公告已发布（独立信号）
             last = wayback_last_capture(url)
             wayback_save(url)   # 主动叫档案馆抓一次；下一班若已发布即可从快照命中
-            # 必须解包:fetch_filing_chart 返回 (chart, fetched_ok)。
-            # 直接接成单值会拿到元组——元组恒为真,这条分支就会无条件谎报
-            # 「公告已发布」,并因返回 pending 而把 run() 里那条「过 20 号未命中
-            # 推 critical 告警」的防线一并抑制掉。
-            chart, _ok = fetch_filing_chart(ty, tm)
-            if chart:
-                return "pending", (f"{tag} USCIS AOS 页已出现该月(用表{chart}) → 公告已发布！"
-                                   "但官网屏蔽 runner 且 Wayback 尚无 200 快照；已请求主动存档，下一班取回")
+            signals = published_signals(ty, tm)
+            if signals:
+                why = "；".join(signals)
+                detail = f"{tag} 公告已发布（{why}），但官网与镜像都打不开，取不到表A/表B"
+                # 记一条 partial 作为去重标记：只在第一次发现时通知，之后每班照常重试
+                if not args.dry_run and not any(r.get("bulletin") == tag for r in log):
+                    log.append({"bulletin": tag, "detected_et": None, "day": None, "hour": None,
+                                "weekday": None, "partial": True, "via": "signal", "signal": why})
+                    save_log(log)
+                    _emit_env("BARK_TITLE", f"EB1A · {ty}年{tm}月签证公告已发布，待录入")
+                    _emit_env("BARK_BODY",
+                              f"{why}。\n官网对探测器关闭，表A/表B 需人工录入：Actions → Sniff Visa Bulletin → "
+                              "Run workflow，填 manual_bulletin / manual_fad / manual_dff。")
+                return "pending", detail
             if last:
                 lt = last[0].astimezone(ET) if ET else last[0]
                 code2 = str(last[1])
@@ -914,7 +922,8 @@ def probe_target(ty, tm, tag, log, args, t_now):
     existing = next((r for r in log if r.get("bulletin") == tag), None)
     if complete:
         if existing:                      # partial 转正
-            existing.pop("partial", None)
+            for k in ("partial", "via", "signal"):
+                existing.pop(k, None)
             existing.update(rec)
         else:
             log.append(rec)
@@ -945,17 +954,6 @@ def probe_target(ty, tm, tag, log, args, t_now):
         return "hit", f"{tag} 命中但未定案（{why}），已记 partial 待重试/人工核对"
     print(f"[guard] {tag} 重试仍未定案：{why}（partial 静默重试中）")
     return "error", f"{tag} 重试仍未定案（{why}），继续每班静默重试"
-
-
-def is_daily_alert_slot(t):
-    """逾期提醒的每日唯一时段：ET 09:00–09:29。
-
-    发布窗外每天约 26–28 次 cron(*/30)，若每次都推就是刷屏。只认这一个半小时槽，
-    保证每天恰好一次（夏/冬令时下 ET 09:00 分别对应 UTC 13:00 / 14:00，均在 cron 覆盖内）。
-    用固定时段而非状态文件：runner 是临时的，跨运行去重得把状态提交进仓库，
-    每天为一个状态文件产生一次提交/PR，噪音比问题本身还大。
-    """
-    return t.hour == 9 and t.minute < 30
 
 
 def run(args):
@@ -991,28 +989,8 @@ def run(args):
     results.sort(key=lambda r: order.get(r[0], 9))
     status, detail = results[0][0], "；".join(d for _, d in results)
 
-    # 逾期未命中 → 每日一次提醒。历史 12 期发布日全部落在 12–20,超过 20 号仍拿不到,
-    # "探测器坏了"的可能性已高于"官方延迟"——2026-09 期就是这样被 403 漏抓、
-    # 却在页面上误报成「尚未发布」。此时要主动叫人,但不能变成刷屏。
-    #
-    # 限频用「固定时段」而非状态文件:runner 是临时的,跨运行去重得把状态提交进仓库,
-    # 那样每天会为一个状态文件产生一次提交/PR,噪音比问题本身还大。
-    # 发布窗外每天约 26 次 cron(*/30),只认 ET 09:00–09:29 这一个槽 → 每天恰好一次。
-    # 代价:该槽若被 GitHub 丢掉就当天不提醒——对「逐日重复的提醒」可以接受。
-    alert_slot = is_daily_alert_slot(t)
-    if status not in ("hit", "pending") and t.day > 20 and alert_slot:
-        ny, nm = next_month(*cur)
-        tag = f"{ny}-{nm:02d}"
-        if not any(r.get("bulletin") == tag and not r.get("partial") for r in log):
-            body = (f"⚠️ {tag} 期已超出历史发布窗口(12–20 号)仍未探到，今日 {t.day} 号。"
-                    "疑似探测通道失效而非官方延迟，请手工核对 travel.state.gov 并按需人工录入。")
-            print(f"[alert] {body}")
-            _emit_env("BARK_TITLE", "EB1A 探测异常⚠️（逾期未命中）")
-            _emit_env("BARK_BODY", body)
-            notify_bark("EB1A 探测异常⚠️（逾期未命中）", body,
-                        "https://travel.state.gov/content/travel/en/legal/visa-law0/visa-bulletin.html")
-    elif status not in ("hit", "pending") and t.day > 20:
-        print(f"[alert] 逾期未命中，但非每日提醒时段(ET {t.hour:02d}:{t.minute:02d})，跳过推送")
+    # 逾期提醒在 check_data_updates.bulletin_pending_note（随每日巡检跑，天然每天一次）。
+    # 原先放在这里、只认 ET 09:00–09:29 一个时段；GitHub 一天只跑几班，几乎永远碰不上。
     return status, detail
 
 
@@ -1039,7 +1017,7 @@ def main():
     ap.add_argument("--bulletin", help="人工录入：公告对应月份，形如 2026-09")
     ap.add_argument("--fad", help="人工录入：表A(Final Action) EB-1 中国 cutoff，形如 2023-07-01 或 current")
     ap.add_argument("--dff", help="人工录入：表B(Dates for Filing) cutoff，形如 2023-12-01 或 current")
-    ap.add_argument("--released", default="", help="人工录入：官方发布日 YYYY-MM-DD(默认今天)")
+    ap.add_argument("--released", default="", help="人工录入：官方发布日 YYYY-MM-DD(留空=未知)")
     ap.add_argument("--chart", default="?", choices=["A", "B", "?"],
                     help="人工录入：本月职业类递交用表(默认 ? 待 USCIS 确认)")
     ap.add_argument("--exact", action="store_true",
