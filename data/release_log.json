@@ -80,5 +80,16 @@
     "dff": "2024-07-01",
     "via": "manual",
     "release_date_source": "unknown"
+  },
+  {
+    "bulletin": "2027-01",
+    "detected_et": "2026-12-22 12:00",
+    "day": 22,
+    "hour": null,
+    "weekday": 1,
+    "fad": "2023-10-01",
+    "dff": "2024-07-01",
+    "via": "manual",
+    "release_date_source": "inferred"
   }
 ]
