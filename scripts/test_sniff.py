@@ -179,33 +179,22 @@ for _f in sorted(_glob.glob(_os.path.join(_root, "scripts", "*.sh"))):
 check(f"scripts/*.sh 无裸 $VAR 紧跟多字节字符{'（命中: ' + ', '.join(_bad) + '）' if _bad else ''}",
       _bad, [])
 
-print("\n## 6. 密探窗口:cron 与门控必须同步")
-# cron 决定"跑不跑",CORE_DAY_HI 决定"探不探"。只放宽一边等于没放宽——
-# 2026-09 就差点这样:cron 加密到 17 号,而实测发布日含 20 号。
-import os as _os  # noqa: E402
-import re as _re  # noqa: E402
-_wf = _os.path.join(_os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))),
-                    ".github", "workflows", "sniff-visa-bulletin.yml")
-_m = _re.search(r"cron:\s*'[\d,]+ [\d-]+ (\d+)-(\d+) \* \*'", open(_wf, encoding="utf-8").read())
-check("cron 加密档期与 CORE_DAY_LO/HI 一致",
-      (int(_m.group(1)), int(_m.group(2))) if _m else None,
-      (S.CORE_DAY_LO, S.CORE_DAY_HI))
-# 历史实测发布日必须全部落在密探窗内,否则命中当天会被稀疏探测拖慢数小时。
-# 只约束本系统观测到的发布日;律所快讯推断的日期(inferred)不参与断言,但落在窗外必须打出来——
-# 2026-10 期 9/29 才发(FY 首期、史上最晚),窗外只有每日两次的哨兵,这不能被静默吞掉。
+print("\n## 6. 探测窗口")
+# GitHub 一天只兑现几班,跑起来的每一班都必须真去探;发布日(含推断)必须都在窗内。
 import json as _json  # noqa: E402
-_log = _json.load(open(_os.path.join(
-    _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))), "data", "release_log.json"),
-    encoding="utf-8"))
-_days = [r["day"] for r in _log if r.get("day") is not None
-         and r.get("release_date_source") != "inferred"]   # 发布日未知/推断的补录期不是观测值
-check(f"实测发布日 {sorted(_days)} 全在密探窗 {S.CORE_DAY_LO}-{S.CORE_DAY_HI} 内",
-      all(S.CORE_DAY_LO <= d <= S.CORE_DAY_HI for d in _days), True)
-_out = [(r["bulletin"], r["day"]) for r in _log if r.get("day") is not None
-        and r.get("release_date_source") == "inferred"
-        and not (S.CORE_DAY_LO <= r["day"] <= S.CORE_DAY_HI)]
-if _out:
-    print(f"  ⚠️ 推断发布日落在密探窗外(仅哨兵覆盖，每日 2 次): {_out}")
+from datetime import datetime  # noqa: E402
+_log = _json.load(open(_os.path.join(_root, "data", "release_log.json"), encoding="utf-8"))
+_days = sorted(r["day"] for r in _log if r.get("day") is not None)
+check(f"历史发布日 {_days} 全在探测窗 {S.DEFAULT_DAY_LO}-{S.DEFAULT_DAY_HI} 内",
+      all(S.DEFAULT_DAY_LO <= d <= S.DEFAULT_DAY_HI for d in _days), True)
+_now = S.now_et
+try:
+    for _t, _want in ((datetime(2026, 12, 22, 14, 44), True), (datetime(2026, 12, 25, 3, 0), True),
+                      (datetime(2026, 12, 27, 23, 0), True), (datetime(2026, 12, 3, 10, 0), False)):
+        S.now_et = lambda _t=_t: _t
+        check(f"{_t:%m-%d %a %H:%M} → {'探' if _want else '不探'}", S.gate([])[0], _want)
+finally:
+    S.now_et = _now
 
 print("\n## 7. 兜底分支不得谎报「已发布」")
 # 2026-09 的真实 bug:fetch_filing_chart 改成返回 (chart, fetched_ok) 后,
@@ -216,53 +205,45 @@ print("\n## 7. 兜底分支不得谎报「已发布」")
 import types  # noqa: E402
 
 _saved = {k: getattr(S, k) for k in
-          ("probe_published", "wayback_check", "wayback_last_capture",
-           "wayback_save", "fetch_filing_chart")}
+          ("probe_published", "wayback_check", "wayback_last_capture", "wayback_save",
+           "fetch_filing_chart", "published_signals", "save_log", "_emit_env")}
+_args = types.SimpleNamespace(dry_run=False, force=True)
 try:
     S.probe_published = lambda ty, tm: (None, "travel.state.gov HTTP 403", None)
-    S.wayback_check = lambda url: None
-    S.wayback_last_capture = lambda url: None
-    S.wayback_save = lambda url: None
-    # USCIS 页取回成功、但没提到目标月 —— 也就是"还没发布"
-    S.fetch_filing_chart = lambda ty, tm: (None, True)
-    st, detail = S.probe_target(2026, 10, "2026-10", [],
-                                types.SimpleNamespace(dry_run=True, force=True),
-                                S.now_et())
-    check("USCIS 未提及该月 → 不得判为已发布", "公告已发布" in detail, False)
-    check("  ↑ 且状态不能是 pending(否则逾期 critical 告警会被抑制)", st == "pending", False)
+    S.wayback_check = S.wayback_last_capture = S.wayback_save = lambda url: None
+    _writes, _env = [], {}
+    S.save_log = lambda rows: _writes.append(len(rows))
+    S._emit_env = _env.__setitem__
+    S.published_signals = lambda ty, tm: []
+    st, detail = S.probe_target(2027, 2, "2027-02", [], _args, S.now_et())
+    check("没有证据 → 不得判为已发布", ("已发布" in detail, st), (False, "error"))
+    check("  ↑ 不写文件、不发通知", (_writes, _env), ([], {}))
+
+    S.published_signals = lambda ty, tm: ["律所快讯已上线"]
+    _rows = []
+    st, _ = S.probe_target(2027, 2, "2027-02", _rows, _args, S.now_et())
+    check("有证据但取不到数字 → 记 partial 并通知", (st, _rows[0]["partial"], "待录入" in _env["BARK_TITLE"]),
+          ("pending", True, True))
+    check("  ↑ 占位记录不含编造的日期和数字",
+          (_rows[0]["detected_et"], _rows[0].get("fad"), _rows[0].get("dff")), (None, None, None))
+    _env.clear()
+    S.probe_target(2027, 2, "2027-02", _rows, _args, S.now_et())
+    check("  ↑ 下一班不重复通知", (_env, len(_rows)), ({}, 1))
 finally:
     for k, v in _saved.items():
         setattr(S, k, v)
 
-print("\n## 6. 逾期提醒限频（每天至多一次）")
-# 发布窗外每天约 28 次 cron(*/30)，早期实现每次探测都推 Bark → 刷屏。
-# 只认 ET 09:00–09:29 一个槽；此处遍历当日全部 cron 槽，命中数必须恰好为 1。
-from datetime import datetime, timezone  # noqa: E402
-
-try:
-    from zoneinfo import ZoneInfo
-    _ET = ZoneInfo("America/New_York")
-except Exception:
-    _ET = None
-
-
-def _slots(y, mo):
-    """当日实际会触发的 cron 槽（UTC 13–23 与 0–2，每半小时），换算到 ET。"""
-    out = []
-    for h in list(range(13, 24)) + [0, 1, 2]:
-        for mi in (0, 30):
-            out.append(datetime(y, mo, 22, h, mi, tzinfo=timezone.utc).astimezone(_ET))
-    return out
-
-
-if _ET:
-    summer = [s for s in _slots(2026, 9) if S.is_daily_alert_slot(s)]
-    winter = [s for s in _slots(2026, 12) if S.is_daily_alert_slot(s)]
-    check("夏令时当日命中次数 = 1", len(summer), 1)
-    check("冬令时当日命中次数 = 1", len(winter), 1)
-    check("命中的是 ET 09:00 那一槽", summer and summer[0].hour == 9, True)
-else:
-    print("  ⏭ 无 zoneinfo，跳过")
+print("\n## 7b. USCIS 用表：用表与月份必须同一句")
+_AOS = ("<p>For Family-Sponsored Filings: you must use the Final Action Dates chart in the Department of State "
+        "Visa Bulletin for {m}.</p><p>For Employment-Based Preference Filings: For all employment-based preference "
+        "categories, you must use the&nbsp;<strong>{c}</strong> chart in the Department of State Visa Bulletin for "
+        "{m}.</p><h2>USCIS {m} Adjustment of Status Filing Charts</h2><h2>Next Month's Adjustment of Status Filing "
+        "Charts</h2>{nxt}<h2>Previous</h2> 2026 November 2026")
+_page = _AOS.format(m="December 2026", c="Dates for Filing", nxt="<a>January 2027</a>")
+check("本月 → B(不受家庭类段落的表A 干扰)", S.parse_filing_chart(_page, 2026, 12), "B")
+check("下月只有链接、还没结论 → None(不得套用本月结论)", S.parse_filing_chart(_page, 2027, 1), None)
+check("表A 措辞", S.parse_filing_chart(_AOS.format(m="August 2026", c="Final Action Dates", nxt="Coming soon"),
+                                    2026, 8), "A")
 
 print("\n## 8. 递交用表：人工一键录入 + 逾期未录入告警")
 # 2026-10 期:USCIS 9/29 当天公布用表B。自动补判只在 self-hosted 跑(托管被 403)而自建 runner
@@ -298,6 +279,37 @@ try:
 finally:
     S.INDEX, C.INDEX_HTML = _saved_idx, _saved_c
     shutil.rmtree(_tmp, ignore_errors=True)
+
+print("\n## 8b. 录入替换占位、抓取失败不改状态、每日提醒")
+_tmp = tempfile.mkdtemp()
+_saved8 = (S.INDEX, S.LOG, S.fetch_filing_chart)
+try:
+    S.INDEX, S.LOG = os.path.join(_tmp, "index.html"), os.path.join(_tmp, "log.json")
+    shutil.copy(_saved8[0], S.INDEX)
+    _vy, _vm, _ = S.read_vb_state()
+    _ny, _nm = S.next_month(_vy, _vm)
+    _tag, _a, _b = f"{_ny}-{_nm:02d}", *S.read_current_ab()
+    S.save_log([{"bulletin": _tag, "partial": True, "via": "signal"}])
+    _st, _ = S.manual(types.SimpleNamespace(bulletin=_tag, fad=_a, dff=_b, released="", chart="?",
+                                            exact=False, dry_run=False))
+    _rows = S.load_log()
+    check("人工录入替换掉 partial 占位", (_st, len(_rows), _rows[0].get("partial"), _rows[0]["fad"]),
+          ("hit", 1, None, _a))
+    _before = open(S.INDEX, encoding="utf-8").read()
+    S.fetch_filing_chart = lambda ty, tm: (None, False)
+    S.resolve_filing_chart()
+    check("USCIS 抓取失败 → index.html 不变(不产生 PR)", open(S.INDEX, encoding="utf-8").read() == _before, True)
+finally:
+    S.INDEX, S.LOG, S.fetch_filing_chart = _saved8
+    shutil.rmtree(_tmp, ignore_errors=True)
+_N = C.bulletin_pending_note
+_done = [{"bulletin": "2026-12"}]
+check("24 号还没消息 → 不提醒", _N(datetime(2026, 12, 24), _done), None)
+check("25 号还没消息 → 提醒", "2027-01" in (_N(datetime(2026, 12, 25), _done) or ""), True)
+check("已知发布未录入 → 当天就提醒",
+      "已发布" in (_N(datetime(2026, 12, 22), _done + [{"bulletin": "2027-01", "partial": True}]) or ""), True)
+check("两期都已录入 → 不提醒", _N(datetime(2026, 12, 28), _done + [{"bulletin": "2027-01"}]), None)
+check("当月期缺失 → 提醒", "本月已生效" in (_N(datetime(2027, 1, 2), _done) or ""), True)
 
 print("\n## 9. I-485 库存：候选命名展开")
 # 2026-05 起官方文件命名变了(既有模式对 5–10 月全部 404),改为按候选列表逐个试。

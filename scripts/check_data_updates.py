@@ -356,10 +356,8 @@ def freshness_report():
 def chart_pending_note(now=None):
     """本月递交用表(index.html 的 FILING_CHART)仍为 '?' 且公告发布已超宽限期 → 返回告警文案;否则 None。
 
-    2026-10 期事故:USCIS 9/29 当天公布职业类用表B,线上却挂了 17 天「逾期未公布」。
-    自动补判只在 self-hosted runner 跑(托管 runner 被 USCIS 403),而自建 runner 并不存在;
-    本机值守 9/18 后再没提交过;页面那行灰字没人看。三条路全断,却没有任何一条告警。
-    这里不抓 USCIS(托管抓不到),只看"我们自己有没有把值填上"——填不上就每天提醒人去填。"""
+    自动补判每班都会问 USCIS；这里不管它为什么没填上(USCIS 没发、通道断了、页面改版)，
+    只看值有没有填上，填不上就每天提醒人去看一眼。"""
     now = now or datetime.now()
     try:
         s = INDEX_HTML.read_text(encoding="utf-8")
@@ -377,8 +375,36 @@ def chart_pending_note(now=None):
     if days <= CHART_GRACE_DAYS:
         return None
     return (f"{vy}年{vm}月递交用表仍未录入（公告发布已 {days} 天；USCIS 通常当天至一周内公布，"
-            "托管 runner 抓不到）——请打开 USCIS 用表页核对，"
+            "自动补判未取到）——请打开 USCIS 用表页核对，"
             "再到 Sniff Visa Bulletin 工作流只填 manual_chart 一键录入")
+
+
+# 近四期发布于 9/29、10/22、11/27、12/22；25 号起仍无消息才值得每天叫人
+BULLETIN_OVERDUE_DAY = 25
+
+
+def bulletin_pending_note(now=None, log=None):
+    """公告还没录入时返回提醒文案，否则 None。随每日巡检跑，天然每天至多一条。
+
+    三种情况要叫人：已知发布但数字没录入；本月的期到了月内还缺；25 号后下月的期仍无消息。"""
+    now = now or datetime.now()
+    if log is None:
+        log = json.loads((REPO_ROOT / "data" / "release_log.json").read_text(encoding="utf-8"))
+    cur = (now.year, now.month)
+    nxt = (now.year + 1, 1) if now.month == 12 else (now.year, now.month + 1)
+    how = "请核对官网，再到 Sniff Visa Bulletin 工作流填 manual_bulletin / manual_fad / manual_dff 录入"
+    for ym in (cur, nxt):
+        tag = f"{ym[0]}-{ym[1]:02d}"
+        rec = next((r for r in log if r.get("bulletin") == tag), None)
+        if rec and not rec.get("partial"):
+            continue
+        if rec:
+            return f"{tag} 期签证公告已发布，但表A/表B 还没录入——{how}"
+        if ym == cur:
+            return f"{tag} 期签证公告至今没有记录（本月已生效）——{how}"
+        if now.day >= BULLETIN_OVERDUE_DAY:
+            return f"{tag} 期签证公告到 {now.day} 号仍未探到，可能是探测通道失效——{how}"
+    return None
 
 
 def probe_status(url: str):
@@ -708,6 +734,10 @@ def main():
     # 逐源新鲜度巡检：报表永远写运行摘要(被动存活证明，不推 Bark)；
     # 只有"有问题"(漏抓/逾期)或"有新数据"才推 Bark —— 空跑一律静默。
     report, stale = freshness_report()
+    bp = bulletin_pending_note()
+    if bp:
+        report.append("  签证公告: ⚠️ " + bp)
+        stale.append(bp)
     cp = chart_pending_note()
     if cp:
         report.append("  递交用表: ⚠️ " + cp)

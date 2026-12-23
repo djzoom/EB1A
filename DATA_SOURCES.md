@@ -4,29 +4,25 @@
 
 ---
 
-## ⚠️ 抓取可达性（2026-08-22 实测）
+## ⚠️ 抓取可达性（会变，以日志里的状态码为准）
 
-抓不抓得到，取决于**主机名**，不是出口 IP 段。同一天在 GitHub 托管 runner 和一条
-住宅宽带上各跑一遍：
-
-| 主机 | 托管 runner | 住宅 IP | 说明 |
+| 主机 | 托管 runner 2026-08-22 | 托管 runner 2026-12-23 | 住宅 IP 2026-08-22 |
 |---|---|---|---|
-| `travel.state.gov` | ❌ 403 | ❌ 403 | 挡所有自动化访问 |
-| `adoption.state.gov` | ✅ 200 | ✅ 200 | **同一套内容树的镜像**，公告页路径完全一致 |
-| `childabduction.state.gov` | ✅ 200 | ✅ 200 | 同上 |
-| `www.uscis.gov`（AOS 用表页） | ❌ 403 | ✅ 200 | 只有住宅 IP 能取 |
-| `www.uscis.gov/sites/.../data`（XLSX） | ✅ | ✅ | 数据文件目录不受影响 |
+| `travel.state.gov` | 403 | 403 | 403 |
+| `adoption.state.gov` / `childabduction.state.gov`（公告镜像） | 200 | **403** | 200 |
+| `www.uscis.gov`（AOS 用表页） | 403 | **200** | 200 |
 
-三条由此而来的规矩，改代码前务必知道：
+镜像主机 2026-10-19 仍可达，2026-11-16 起全部 403。住宅 IP 在那之后没有复测过。
 
-1. **任何抓 DOS 公告的地方都必须遍历 `HOSTS` 三个主机**，不能只打 `travel.state.gov`。
-   `probe_published()` 是对的；`selftest()` 曾经硬编码单主机，因此白白退到 Wayback 兜底。
-2. **`travel.state.gov` 返回 403 不等于「抓不到公告」**。预检脚本曾因此把一台
-   完全能干活的机器判成「不可用」。判定口径应是「公告通道任一主机通即算通」。
-3. **USCIS 用表这条路托管 runner 走不通**，`data-update.yml` 里那一步已加
-   `if: runner.environment == 'self-hosted'`；日常由本机 cron
-   `scripts/uscis_chart_watch.sh` 值守。在托管 runner 上跑只会把状态写成
-   「获取失败」，掩盖「USCIS 尚未公布」这个真相。
+改代码前要知道：
+
+1. **不要把某次实测写死成「只在某处运行」的条件。** 用表步骤曾因 8 月的 403 限定只在自建 runner
+   上跑，而那台 runner 不存在；USCIS 后来放行了，这一步仍然每天被跳过。让它每班都试，失败时不改数据即可。
+2. 抓 DOS 公告必须遍历 `HOSTS` 三个主机，任一可达即算通。
+3. 官网全部打不开时，`published_signals()` 用 USCIS 用表页和律所快讯判断「发了没有」。
+   这些是二手来源，只用来通知，不从中取表A/表B。
+4. GitHub 不会准点跑定时任务，排得再密一天也只有 2–8 班，不要再加时段过滤。
+5. `GITHUB_TOKEN` 的 push 或合并不会触发其他工作流，更新后必须显式触发部署。
 
 ---
 

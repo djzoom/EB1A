@@ -2,21 +2,8 @@
 
 > ## 先读这段：多数情况下你不需要自建 runner
 >
-> 实测（2026-08-22，托管 runner 与住宅 IP 各跑一遍）：
->
-> | 数据源 | GitHub 托管 runner | 住宅 IP |
-> |---|---|---|
-> | **DOS 公告**（表A/表B cutoff） | ✅ 200 —— 走 `adoption.state.gov` 镜像 | ✅ 200 |
-> | **USCIS AOS 递交用表** | ❌ **403** | ✅ 200 |
->
-> WAF 规则是挂在 hostname 上的，不是按出口 IP 段封的：`travel.state.gov` 挡所有人，
-> 但同一套内容树的两个镜像主机谁都不挡。**排期数字托管 runner 就能抓到，不需要你的机器。**
->
-> 真正只有住宅 IP 能做的，只剩「每小时问一次 USCIS 用表」这一个 HTTP 请求——
-> 那件事用 `scripts/uscis_chart_watch.sh` 一个 cron 就够，不必注册 runner。
->
-> **所以自建 runner 现在只有一个用途**：托管探测万一失效（过了 20 号仍没抓到公告）时的
-> 人工接管保险。装不装取决于你要不要这层冗余。下面的步骤依然有效。
+> 只想让自己的电脑帮忙抓取，用 `bash scripts/uscis_chart_watch.sh --install` 就够，不必注册 runner。
+> 当前可达性见 [`DATA_SOURCES.md`](../DATA_SOURCES.md) 开头。下面的步骤仍然有效，留作备用。
 
 ## TL;DR（20 分钟上线）
 
@@ -204,25 +191,16 @@ chmod 600 ~/.eb1a_gh_token                       #    权限：本仓库 Variabl
 节奏大致是：每月 7 号前后打开 → 公告出来、数据自动上线并推送到手机 → 确认后关掉。
 一个月开着一到两周，其余时间机器上什么都不跑。
 
-### 3.2 USCIS 用表值守（与 runner 无关，建议装）
-
-用表是唯一必须走住宅 IP 的东西，但它只需要一个 HTTP 请求，不值得为它开整台 runner：
+### 3.2 本机值守（与 runner 无关）
 
 ```bash
 bash scripts/uscis_chart_watch.sh            # 跑一次
-bash scripts/uscis_chart_watch.sh --install  # 装进 crontab（每小时 :17）
+bash scripts/uscis_chart_watch.sh --install  # 每小时 :17 一次（macOS 用 LaunchAgent，其他用 cron）
 bash scripts/uscis_chart_watch.sh --remove   # 卸载
 ```
 
-**值守语义，不是跑一次就完。** USCIS 可能拖很久——实测 2026-09 期公告 8/14 发布，
-到 8/22 官网仍挂着「Coming soon」。所以拿不到就继续每小时问；一旦判定出 A/B，
-`resolve_filing_chart()` 会自己短路（不再发请求），成本趋近于零；下一期公告上线
-把 `FILING_CHART` 重置回 `'?'`，值守自动重新开始。
-
-判定出结果时推一条 Bark，并自动 commit + push 上线。
-
-> `data-update.yml` 里的用表步骤已加 `if: runner.environment == 'self-hosted'` —— 
-> 在托管 runner 上跑那一步只会写下「获取失败」，掩盖「USCIS 尚未公布」这个真相。
+每小时同时检查公告和递交用表，拿到就提交、推送、发 Bark。安装时会当场测试这条网络能不能取到公告。
+仓库不在 `main`、有未提交的改动、或有未推送的提交时，它会跳过，不动你的东西。
 
 ### 3.3 自动开合（装上就不用管）
 

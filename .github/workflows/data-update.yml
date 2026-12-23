@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: write
+  actions: write        # 推送后主动触发部署/打包
 
 jobs:
   check-and-download:
@@ -28,17 +29,12 @@ jobs:
         id: check
         run: python scripts/check_data_updates.py
 
-      # USCIS 的 AOS 用表页是独立于 DOS 公告的第二数据源，且通常滞后公告数日。
-      # 但实测 USCIS 对 GitHub 托管 runner 返回 403（DOS 公告不同：镜像主机
-      # adoption.state.gov 在托管 runner 上是 200 的，那条通道不受影响）。
-      # 在托管 runner 上跑这一步只会把状态写成「获取失败」，掩盖「USCIS 尚未公布」
-      # 这个真相 —— 所以只在自建 runner（住宅 IP）上跑。
-      # 没有自建 runner 时，由本机 cron 值守：scripts/uscis_chart_watch.sh
-      - name: Resolve AOS filing chart (residential IP only; USCIS 403s hosted runners)
-        if: runner.environment == 'self-hosted'
+      # USCIS 的 AOS 用表页是独立于 DOS 公告的第二数据源，通常滞后公告数日，须单独轮询。
+      - name: Resolve AOS filing chart
         run: python scripts/sniff_visa_bulletin.py --filing-chart || true
 
       - name: Commit and push if new files
+        id: push
         run: |
           git config user.name "djzoom"
           git config user.email "djwangzhong@gmail.com"
@@ -50,7 +46,17 @@ jobs:
           else
             git commit -m "Auto-update: new USCIS/DOS data $(date +%Y-%m-%d)"
             git push
+            echo "pushed=true" >> "$GITHUB_OUTPUT"
           fi
+
+      # GITHUB_TOKEN 的 push 不会触发其他工作流，须主动触发，否则页面不更新
+      - name: Deploy the pushed update
+        if: steps.push.outputs.pushed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh workflow run deploy-pages.yml --repo "$GITHUB_REPOSITORY" --ref main
+          gh workflow run package-offline.yml --repo "$GITHUB_REPOSITORY" --ref main
 
       # 把 I-140 趋势 + f 估计写进运行摘要，便于每次复看"申请潮"走势与 f/排到区间
       - name: I-140 trend + f estimate (to run summary)

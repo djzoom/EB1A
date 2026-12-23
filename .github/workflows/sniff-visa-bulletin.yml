@@ -46,22 +46,19 @@ on:
         options: ['?', 'A', 'B']
         default: '?'
   schedule:
-    # 覆盖美东 ~09:00–21:00（含上午盲区；含夏/冬令时）。脚本再按美东时间精确门控。
-    # 注意：GitHub 定时任务不保证准点、高负载会延迟/丢弃，故时段放宽 + 多槽位以降低漏抓概率。
-    - cron: '*/30 13-23 7-26 * *'   # 美东上午~晚（ET09–19 EDT ≈ UTC13–23）；覆盖安全窗 7–26 号
-    - cron: '*/30 0-2 8-27 * *'     # 傍晚 ET 溢出到 UTC 次日 0–2 点（含冬令时）
-    # 提速：核心日(10–20号) ET09–17（≈UTC13–21）补 :10/:20/:40/:50，与 */30 合成每 10 分钟。
-    # 上界与脚本里的 CORE_DAY_HI 必须一致——只放宽一边等于没放宽:cron 决定"跑不跑",
-    # 门控决定"探不探"。实测发布日含 20 号,故两边同步取 20。
-    - cron: '10,20,40,50 13-21 10-20 * *'
-    # 窗外稀疏哨兵（每天 ET 上午/下午各一次）：覆盖 27号–6号的空窗——极端早发/晚发，
-    # 以及"上月期错过后的跨月补探"（run() 对缺失的当月期绕过门控直接补）。
-    - cron: '0 14,20 1-6,27-31 * *'
+    # GitHub 不保证定时任务准点：排得再密，实测一天也只兑现 2–8 班。所以这里只管多排，
+    # 脚本不再按时段/周末二次过滤（gate 只看日期），跑起来的每一班都会真去探。
+    - cron: '*/30 13-23 7-31 * *'          # 美东白天
+    - cron: '*/30 0-2 1,8-31 * *'          # 美东傍晚，溢出到 UTC 次日
+    - cron: '10,20,40,50 13-21 10-31 * *'  # 近四期都在 22 号之后发布，加密到月底
+    - cron: '0 14,20 1-6 * *'              # 月初：补探错过的当月期
+    # 用表：公告录入后 USCIS 可能晚几天才公布，上面每一班也会顺带补判
 
 # 命中后不再直接写 main，而是开 PR 待人工复核，避免误报数据自动上线/打包。
 permissions:
   contents: write
   pull-requests: write
+  actions: write        # 合并后主动触发部署/打包
 
 # 让 checkout/setup-python 用 Node 24 运行，消除 Node 20 弃用警告
 env:
@@ -110,15 +107,14 @@ jobs:
           fi
 
       # 补判本月递交用表：FILING_CHART 仍为 '?' 时从 USCIS AOS 页确认(USCIS 常滞后公告 1-2 天)。
-      # ⚠️ 只在自建 runner(住宅 IP)上跑。USCIS 对托管 runner 返 403 → 状态被写成
-      # 「获取失败」→ index.html 变了 → 自动开 PR → Bark 误报「探测到新签证公告」。
-      # 2026-08-22 真实发生过一次。日常由本机 cron scripts/uscis_chart_watch.sh 值守。
-      - name: Resolve filing chart if pending (residential IP only; USCIS 403s hosted runners)
-        if: ${{ runner.environment == 'self-hosted' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.drill && !inputs.backfill && !inputs.selftest && !inputs.announce && !inputs.rehearse)) }}
+      # 2026-08 时 USCIS 对托管 runner 返 403，这一步曾限定只在自建 runner 上跑；那台 runner
+      # 不存在，于是它从没跑过。2026-11-09 起的 24 次实测全部可达，已放开。
+      # 抓取失败不改任何文件，不会再产生误报 PR。
+      - name: Resolve filing chart if pending
+        if: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.drill && !inputs.backfill && !inputs.selftest && !inputs.announce && !inputs.rehearse) }}
         run: python scripts/sniff_visa_bulletin.py --filing-chart
 
       # 数据若改动则开 PR；无改动时静默跳过（不建 PR）。
-      # 合并 PR → push 到 main → 由 deploy-pages.yml 自动部署、package-offline.yml 自动重打包。
       - name: Open review PR if changed
         id: cpr
         uses: peter-evans/create-pull-request@v7
@@ -149,8 +145,8 @@ jobs:
           BARK_KEY: ${{ secrets.BARK_KEY }}
         run: python scripts/sniff_visa_bulletin.py --send-bark
 
-      # 自动合并刚创建的 PR → push 到 main → 触发 deploy-pages 部署 + package-offline 重打包。
-      # 数据已过理智门禁；如有误可在 commit 历史回滚。合并失败则保留 PR 供手动合并。
+      # 自动合并刚创建的 PR。数据已过理智门禁；如有误可在 commit 历史回滚。
+      # 合并失败则保留 PR 供手动合并。
       - name: Auto-merge the update PR
         if: steps.cpr.outputs.pull-request-operation == 'created'
         env:
@@ -158,3 +154,13 @@ jobs:
         run: |
           gh pr merge ${{ steps.cpr.outputs.pull-request-number }} --merge --delete-branch \
             || { echo "::error::自动合并失败，PR 已保留，请手动合并 ${{ steps.cpr.outputs.pull-request-url }}"; exit 1; }
+
+      # GITHUB_TOKEN 合并产生的 push 不会触发其他工作流（GitHub 防递归的规则），
+      # 只有 workflow_dispatch 例外。不主动触发的话，数据进了 main 但页面不会更新。
+      - name: Deploy the merged update
+        if: steps.cpr.outputs.pull-request-operation == 'created'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh workflow run deploy-pages.yml --repo "$GITHUB_REPOSITORY" --ref main
+          gh workflow run package-offline.yml --repo "$GITHUB_REPOSITORY" --ref main

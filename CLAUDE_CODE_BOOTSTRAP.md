@@ -13,19 +13,15 @@
 
 重写为 agent-based simulation，模拟 DOS 真实月度签证分配。
 
-## 🛠 运维现状（接手前必读，2026-08-22）
+## 🛠 运维现状（接手前必读，2026-12-23）
 
-排期数据靠 `scripts/sniff_visa_bulletin.py` + 两个 workflow 自动上线。踩过的坑都在
-[`DATA_SOURCES.md`](./DATA_SOURCES.md) 开头的可达性表和
-[`docs/self-hosted-runner.md`](./docs/self-hosted-runner.md)，这里只留最省时间的三条。
+2026-10 到 2027-01 四期的表A/表B 都是人工录入的。可达性和由此而来的规矩见
+[`DATA_SOURCES.md`](./DATA_SOURCES.md) 开头。
 
-**分工**（同一天在托管 runner 与住宅 IP 各实测过）：
-
-- **DOS 公告**：托管 runner 就能抓，走 `adoption.state.gov` 镜像（`travel.state.gov` 403，
-  但 WAF 是按 hostname 配的，镜像不挡）。不需要自建 runner。
-- **USCIS AOS 用表**：托管 runner 403，只有住宅 IP 能取 → 本机 cron
-  `scripts/uscis_chart_watch.sh` 每小时值守，直到拿到 A/B。
-- **自建 runner**：只剩「过了 20 号仍没抓到公告」时人工接管这一个用途。
+- **USCIS 用表**：托管 runner 每班自动判定并上线。
+- **DOS 公告**：官网与镜像对托管 runner 全是 403。托管端只能认出「已发布」，记一条 `partial` 占位并
+  推一次 Bark；数字靠人工录入，或由 `scripts/local_watch.py` 在本机抓取（住宅 IP 待复测）。
+- **没录入会一直提醒**：`check_data_updates.py` 的 `bulletin_pending_note` / `chart_pending_note`，每天一条。
 
 **同一个 bug 模式已经咬了三次**，写解析/抓取代码时优先怀疑它：
 
@@ -200,7 +196,8 @@ EB1A/
 │   ├── sniff_visa_bulletin.py    (公告探测/解析/写回，含 --selftest --filing-chart --manual)
 │   ├── test_sniff.py             (解析器回归测试)
 │   ├── check_data_updates.py     (USCIS/DOS 数据文件巡检)
-│   ├── uscis_chart_watch.sh      (AOS 用表本机值守 cron)
+│   ├── local_watch.py            (本机值守：公告 + 用表，每小时一次)
+│   ├── uscis_chart_watch.sh      (local_watch.py 的入口)
 │   ├── preflight_local_egress.py (出口可达性预检)
 │   ├── setup_local_runner.sh     (自建 runner 一键安装)
 │   ├── runner_ctl.sh             (runner 手动/自动开关)
